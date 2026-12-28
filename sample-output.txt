@@ -1,0 +1,20 @@
+
+/baseline - 3/7 present
+  Missing  Content-Security-Policy
+  Present  X-Content-Type-Options
+  Missing  X-Frame-Options
+  Missing  Referrer-Policy
+  Present  Cookie HttpOnly
+  Present  Cookie SameSite
+  Missing  Cookie Secure
+
+/improved - 7/7 present
+  Present  Content-Security-Policy
+  Present  X-Content-Type-Options
+  Present  X-Frame-Options
+  Present  Referrer-Policy
+  Present  Cookie HttpOnly
+  Present  Cookie SameSite
+  Present  Cookie Secure
+
+Presence checks only. Local HTTP does not demonstrate HTTPS.
