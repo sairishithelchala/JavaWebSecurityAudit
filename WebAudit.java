@@ -1,74 +1,128 @@
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-import java.net.*;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Executors;
 
+/** Local JDK HTTP adapter. Run with java WebAudit.java. */
 public class WebAudit {
-    // The OS assigns an unused port on the local machine.
-    public static void main(String[] args) throws Exception {
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/", exchange -> {
-            boolean improved = exchange.getRequestURI().getPath().equals("/improved");
-            var headers = exchange.getResponseHeaders();
-            headers.set("Content-Type", "text/plain; charset=utf-8");
-            headers.set("X-Content-Type-Options", "nosniff");
-            if (improved) {
-                headers.set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'");
-                headers.set("X-Frame-Options", "DENY");
-                headers.set("Referrer-Policy", "no-referrer");
-            }
-            headers.set("Set-Cookie", "demo=example; HttpOnly; SameSite=Lax" +
-                        (improved ? "; Secure" : ""));
-            byte[] body = "Local Java demo".getBytes(StandardCharsets.UTF_8);
-            exchange.sendResponseHeaders(200, body.length);
-            try (var out = exchange.getResponseBody()) {
-                out.write(body);
-            }
-        });
-        server.start();
-        try {
-            inspect(server.getAddress().getPort(), "/baseline");
-            inspect(server.getAddress().getPort(), "/improved");
-            System.out.println("\nPresence checks only. Local HTTP does not demonstrate HTTPS.");
-        } finally {
-            server.stop(0);
+    static final class Demo implements AuditCore.Exchange {
+        private final Headers headers = new Headers();
+        private final List<Boolean> results = new ArrayList<>();
+
+        public void set(String name, String value) { headers.set(name, value); }
+        public String get(String name) { return headers.getFirst(name); }
+        public void record(boolean present) { results.add(present); }
+    }
+
+    static String report() {
+        Demo baseline = new Demo();
+        Demo improved = new Demo();
+        AuditCore.compare(baseline, improved);
+        return "[" + baseline.results + "," + improved.results + "]";
+    }
+
+    static void send(HttpExchange exchange, int status, String type, String body)
+            throws java.io.IOException {
+        Headers h = exchange.getResponseHeaders();
+        h.set("Content-Type", type + "; charset=utf-8");
+        h.set("Cache-Control", "no-store");
+        h.set("X-Content-Type-Options", "nosniff");
+        h.set("Referrer-Policy", "no-referrer");
+        h.set("X-Frame-Options", "DENY");
+        h.set("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
+                + "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (var stream = exchange.getResponseBody()) { stream.write(bytes); }
+    }
+
+    static void handle(HttpExchange e) throws java.io.IOException {
+        if (!"GET".equals(e.getRequestMethod())) {
+            send(e, 405, "text/plain", "Use GET");
+            return;
+        }
+        switch (e.getRequestURI().getPath()) {
+            case "/" -> send(e, 200, "text/html", Files.readString(Path.of("web/index.html")));
+            case "/app.js" -> send(e, 200, "text/javascript", Files.readString(Path.of("web/app.js")));
+            case "/api/audit" -> send(e, 200, "application/json",
+                "{\"checkedAt\":\"" + Instant.now() + "\",\"report\":" + report() + "}");
+            case "/report.json" -> send(e, 200, "application/json", report());
+            default -> send(e, 404, "text/plain", "Not found");
         }
     }
 
-    private static void inspect(int port, String path) throws Exception {
-        URL url = URI.create("http://127.0.0.1:" + port + path).toURL();
-        var connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(5000);
-        connection.setReadTimeout(5000);
-        try {
-            if (connection.getResponseCode() != 200) {
-                throw new java.io.IOException("Unexpected demo response");
-            }
-            Map<String, Boolean> checks = new LinkedHashMap<>();
-            for (String name : List.of("Content-Security-Policy", "X-Content-Type-Options",
-                                       "X-Frame-Options", "Referrer-Policy")) {
-                String value = connection.getHeaderField(name);
-                checks.put(name, value != null && !value.isBlank());
-            }
-            // The bundled server sends one demo cookie. Skip its name and value.
-            String cookie = connection.getHeaderField("Set-Cookie");
-            Set<String> attributes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            if (cookie != null) {
-                String[] parts = cookie.split(";");
-                for (int i = 1; i < parts.length; i++) {
-                    attributes.add(parts[i].trim().split("=", 2)[0]);
-                }
-            }
-            for (String flag : List.of("HttpOnly", "SameSite", "Secure")) {
-                checks.put("Cookie " + flag, attributes.contains(flag));
-            }
-            long present = checks.values().stream().filter(Boolean::booleanValue).count();
-            System.out.printf("%n%s - %d/%d present%n", path, present, checks.size());
-            checks.forEach((key, found) ->
-                System.out.printf("  %-8s %s%n", found ? "Present" : "Missing", key));
-        } finally {
-            connection.disconnect();
+    public static void main(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("--test")) {
+            System.out.println(report());
+            return;
         }
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 8080), 0);
+        server.setExecutor(Executors.newFixedThreadPool(4));
+        server.createContext("/", WebAudit::handle);
+        server.start();
+        System.out.println("Open http://127.0.0.1:8080/   |   Ctrl+C to stop");
+    }
+}
+
+/** Shared Java code for the hosted and local backends. No user-supplied targets. */
+final class AuditCore {
+    interface Exchange {
+        void set(String name, String value);
+        String get(String name);
+        void record(boolean present);
+    }
+
+    static void compare(Exchange baseline, Exchange improved) {
+        prepare(baseline, false);
+        prepare(improved, true);
+        inspect(baseline);
+        inspect(improved);
+    }
+
+    static void prepare(Exchange response, boolean improved) {
+        response.set("X-Content-Type-Options", "nosniff");
+        if (improved) {
+            response.set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'");
+            response.set("X-Frame-Options", "DENY");
+            response.set("Referrer-Policy", "no-referrer");
+            response.set("Set-Cookie", "demo=example; HttpOnly; SameSite=Lax; Secure");
+        } else {
+            response.set("Set-Cookie", "demo=example; HttpOnly; SameSite=Lax");
+        }
+    }
+
+    static boolean present(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    static boolean hasFlag(String cookie, String name) {
+        if (cookie == null) return false;
+        // Skip the name/value pair and compare only whole attribute names.
+        String[] fields = cookie.split(";");
+        for (int i = 1; i < fields.length; i++) {
+            String field = fields[i];
+            int eq = field.indexOf("=");
+            if (eq >= 0) field = field.substring(0, eq);
+            if (field.trim().equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
+    static void inspect(Exchange response) {
+        response.record(present(response.get("Content-Security-Policy")));
+        response.record(present(response.get("X-Content-Type-Options")));
+        response.record(present(response.get("X-Frame-Options")));
+        response.record(present(response.get("Referrer-Policy")));
+        String cookie = response.get("Set-Cookie");
+        response.record(hasFlag(cookie, "HttpOnly"));
+        response.record(hasFlag(cookie, "SameSite"));
+        response.record(hasFlag(cookie, "Secure"));
     }
 }

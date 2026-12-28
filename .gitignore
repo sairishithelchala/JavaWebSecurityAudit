@@ -1,5 +1,5 @@
+dist/
+site.tar.gz
+
+.build/
 *.class
-.idea/
-.vscode/
-out/
-.env
